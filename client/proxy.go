@@ -2,20 +2,44 @@ package client
 
 import (
 	"01proxy/model"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"time"
 )
 
-type ProxyHandler struct{}
+// ProxyHandler requires HTTP proxy authentication (Proxy-Authorization: Basic)
+// on every CONNECT request. Credentials come from the TCPRP_AUTH env var
+// in "user:password" form.
+type ProxyHandler struct {
+	credHash [32]byte
+}
+
+func (h *ProxyHandler) authorized(r *http.Request) bool {
+	user, pass, ok := parseProxyBasicAuth(r.Header.Get("Proxy-Authorization"))
+	if !ok {
+		return false
+	}
+	got := sha256.Sum256([]byte(user + ":" + pass))
+	return subtle.ConstantTimeCompare(got[:], h.credHash[:]) == 1
+}
 
 func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Only handle CONNECT method for HTTPS tunneling
 	if r.Method != http.MethodConnect {
 		http.Error(w, "Only HTTPS (CONNECT) is supported", http.StatusMethodNotAllowed)
 		log.Printf("Rejected non-CONNECT request: %s %s", r.Method, r.URL)
+		return
+	}
+
+	if !h.authorized(r) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="tcprp"`)
+		http.Error(w, "Proxy authentication required", http.StatusProxyAuthRequired)
+		log.Printf("Rejected unauthenticated CONNECT from %s", r.RemoteAddr)
 		return
 	}
 
@@ -60,7 +84,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func Proxy() *net.TCPAddr {
-	proxy := &ProxyHandler{}
+	creds := os.Getenv("TCPRP_AUTH")
+	if creds == "" {
+		log.Fatal("TCPRP_AUTH must be set to user:password; refusing to run an open proxy")
+	}
+	proxy := &ProxyHandler{credHash: sha256.Sum256([]byte(creds))}
 	server := &http.Server{
 		Addr:         ":0",
 		Handler:      proxy,
